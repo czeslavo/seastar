@@ -1649,6 +1649,19 @@ class DiskPerfTuner(PerfTunerBase):
 
         return disks_info_by_type
 
+    def __block_device(self, device):
+        """
+        Returns the udev object of the given block device, e.g. 'sda1' or 'nvme0n1'.
+
+        Looks the device up through its /dev node when there is one, and by its name in sysfs otherwise: a container
+        usually has sysfs but no block device nodes.
+        """
+        dev_node = "/dev/{}".format(device)
+        if os.path.exists(dev_node):
+            return pyudev.Devices.from_device_file(self.__pyudev_ctx, dev_node)
+
+        return pyudev.Devices.from_name(self.__pyudev_ctx, 'block', device)
+
     def __learn_directories(self):
         return { directory : self.__learn_directory(directory) for directory in self.args.dirs }
 
@@ -1687,7 +1700,7 @@ class DiskPerfTuner(PerfTunerBase):
             # If the device is virtual but doesn't have slaves (e.g. as nvm-subsystem virtual devices) handle it
             # as a regular device.
             if slaves:
-                return list(itertools.chain.from_iterable([ self.__get_phys_devices(pyudev.Devices.from_device_file(self.__pyudev_ctx, "/dev/{}".format(slave))) for slave in slaves ]))
+                return list(itertools.chain.from_iterable([ self.__get_phys_devices(self.__block_device(slave)) for slave in slaves ]))
 
         # device node is something like /dev/sda1 - we need only the part without /dev/
         return [ re.match(r'/dev/(\S+\d*)', udev_obj.device_node).group(1) ]
@@ -1702,7 +1715,7 @@ class DiskPerfTuner(PerfTunerBase):
                 if device in disk2irqs.keys():
                     continue
 
-                udev_obj = pyudev.Devices.from_device_file(self.__pyudev_ctx, "/dev/{}".format(device))
+                udev_obj = self.__block_device(device)
                 dev_sys_path = udev_obj.sys_path
 
                 # If the device is iSCSI disk, we should skip discovering IRQs
@@ -1745,40 +1758,37 @@ class DiskPerfTuner(PerfTunerBase):
 
         return disk2irqs
 
-    def __get_feature_file(self, dev_node, path_creator):
+    def __get_feature_file(self, udev, path_creator):
         """
         Find the closest ancestor with the given feature and return its ('feature file', 'device node') tuple.
 
         If there isn't such an ancestor - return (None, None) tuple.
 
-        :param dev_node Device node file name, e.g. /dev/sda1
+        :param udev A udev object of the device, e.g. of /dev/sda1
         :param path_creator A functor that creates a feature file name given a device system file name
         """
         # Sanity check
-        if dev_node is None or path_creator is None:
+        if udev is None or udev.device_node is None or path_creator is None:
             return None, None
 
-        udev = pyudev.Devices.from_device_file(pyudev.Context(), dev_node)
         feature_file = path_creator(udev.sys_path)
 
         if os.path.exists(feature_file):
-            return feature_file, dev_node
-        elif udev.parent is not None:
-            return self.__get_feature_file(udev.parent.device_node, path_creator)
+            return feature_file, udev.device_node
         else:
-            return None, None
+            return self.__get_feature_file(udev.parent, path_creator)
 
-    def __tune_one_feature(self, dev_node, path_creator, value, tuned_devs_set):
+    def __tune_one_feature(self, udev, path_creator, value, tuned_devs_set):
         """
         Find the closest ancestor that has the given feature, configure it and
         return True.
 
         If there isn't such ancestor - return False.
 
-        :param dev_node Device node file name, e.g. /dev/sda1
+        :param udev A udev object of the device, e.g. of /dev/sda1
         :param path_creator A functor that creates a feature file name given a device system file name
         """
-        feature_file, feature_node = self.__get_feature_file(dev_node, path_creator)
+        feature_file, feature_node = self.__get_feature_file(udev, path_creator)
 
         if feature_file is None:
             return False
@@ -1789,26 +1799,26 @@ class DiskPerfTuner(PerfTunerBase):
 
         return True
 
-    def __tune_io_scheduler(self, dev_node, io_scheduler):
-        return self.__tune_one_feature(dev_node, lambda p : os.path.join(p, 'queue', 'scheduler'), io_scheduler, self.__io_scheduler_tuned_devs)
+    def __tune_io_scheduler(self, udev, io_scheduler):
+        return self.__tune_one_feature(udev, lambda p : os.path.join(p, 'queue', 'scheduler'), io_scheduler, self.__io_scheduler_tuned_devs)
 
-    def __tune_nomerges(self, dev_node):
-        return self.__tune_one_feature(dev_node, lambda p : os.path.join(p, 'queue', 'nomerges'), self.__nomerges, self.__nomerges_tuned_devs)
+    def __tune_nomerges(self, udev):
+        return self.__tune_one_feature(udev, lambda p : os.path.join(p, 'queue', 'nomerges'), self.__nomerges, self.__nomerges_tuned_devs)
 
     # If write cache configuration is not requested - return True immediately
-    def __tune_write_back_cache(self, dev_node):
+    def __tune_write_back_cache(self, udev):
         if self.__write_cache_config is None:
             return True
 
-        return self.__tune_one_feature(dev_node, lambda p : os.path.join(p, 'queue', 'write_cache'), self.__write_cache_config, self.__write_back_cache_tuned_devs)
+        return self.__tune_one_feature(udev, lambda p : os.path.join(p, 'queue', 'write_cache'), self.__write_cache_config, self.__write_back_cache_tuned_devs)
 
-    def __get_io_scheduler(self, dev_node):
+    def __get_io_scheduler(self, udev):
         """
         Return a supported scheduler that is also present in the required schedulers list (__io_schedulers).
 
         If there isn't such a supported scheduler - return None.
         """
-        feature_file, feature_node = self.__get_feature_file(dev_node, lambda p : os.path.join(p, 'queue', 'scheduler'))
+        feature_file, feature_node = self.__get_feature_file(udev, lambda p : os.path.join(p, 'queue', 'scheduler'))
 
         lines = readlines(feature_file)
         if not lines:
@@ -1825,18 +1835,18 @@ class DiskPerfTuner(PerfTunerBase):
         return next((scheduler for scheduler in self.__io_schedulers if scheduler in supported_schedulers), None)
 
     def __tune_disk(self, device):
-        dev_node = "/dev/{}".format(device)
-        io_scheduler = self.__get_io_scheduler(dev_node)
+        udev = self.__block_device(device)
+        io_scheduler = self.__get_io_scheduler(udev)
 
         if not io_scheduler:
             perftune_print("Not setting I/O Scheduler for {} - required schedulers ({}) are not supported".format(device, list(self.__io_schedulers)))
-        elif not self.__tune_io_scheduler(dev_node, io_scheduler):
+        elif not self.__tune_io_scheduler(udev, io_scheduler):
             perftune_print("Not setting I/O Scheduler for {} - feature not present".format(device))
 
-        if not self.__tune_nomerges(dev_node):
+        if not self.__tune_nomerges(udev):
             perftune_print("Not setting 'nomerges' for {} - feature not present".format(device))
 
-        if not self.__tune_write_back_cache(dev_node):
+        if not self.__tune_write_back_cache(udev):
                 perftune_print("Not setting 'write_cache' for {} - feature not present".format(device))
 
     def __tune_disks(self, disks):
